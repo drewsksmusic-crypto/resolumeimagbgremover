@@ -1,0 +1,170 @@
+name: Build plugin
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write # lets tagged builds publish a GitHub Release
+
+env:
+  FFGL_COMMIT: 5b6e07840277df9ec35a228b9eb067636316350f # resolume/ffgl master, Sep 2026
+  ORT_VERSION: "1.24.4"                                  # Microsoft.ML.OnnxRuntime.DirectML
+  DML_VERSION: "1.15.4"                                  # Microsoft.AI.DirectML
+  RVM_URL: https://github.com/PeterL1n/RobustVideoMatting/releases/download/v1.0.0
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    defaults:
+      run:
+        working-directory: imag-person-key # the project lives in this subfolder of the repo
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Visual Studio tools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache downloads
+        uses: actions/cache@v4
+        with:
+          path: imag-person-key/downloads
+          key: deps-${{ env.ORT_VERSION }}-${{ env.DML_VERSION }}-rvm-v1
+
+      - name: Fetch FFGL SDK, ONNX Runtime, DirectML and the AI models
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force downloads, third_party | Out-Null
+
+          function Get-File($url, $out) {
+            if (-not (Test-Path $out)) {
+              Write-Host "Downloading $url"
+              Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing
+            }
+          }
+          function Find-One($root, $name, $pattern) {
+            $f = Get-ChildItem -Path $root -Recurse -Filter $name |
+                 Where-Object { $_.FullName -match $pattern } | Select-Object -First 1
+            if (-not $f) { throw "Could not find $name under $root (path must match '$pattern')" }
+            return $f.FullName
+          }
+
+          # Resolume FFGL SDK, pinned
+          git clone --quiet https://github.com/resolume/ffgl.git third_party/ffgl
+          git -C third_party/ffgl checkout --quiet $env:FFGL_COMMIT
+
+          # ONNX Runtime (DirectML build) and DirectML, from NuGet
+          Get-File "https://www.nuget.org/api/v2/package/Microsoft.ML.OnnxRuntime.DirectML/$env:ORT_VERSION" downloads/ort.zip
+          Get-File "https://www.nuget.org/api/v2/package/Microsoft.AI.DirectML/$env:DML_VERSION" downloads/dml.zip
+          Expand-Archive downloads/ort.zip -DestinationPath downloads/ort -Force
+          Expand-Archive downloads/dml.zip -DestinationPath downloads/dml -Force
+
+          $ortInc = Split-Path (Find-One downloads/ort onnxruntime_cxx_api.h 'include')
+          Find-One downloads/ort dml_provider_factory.h 'include' | Out-Null
+          $ortLib = Find-One downloads/ort onnxruntime.lib 'win-x64'
+          $ortDll = Find-One downloads/ort onnxruntime.dll 'win-x64'
+          $dmlDll = Find-One downloads/dml DirectML.dll 'x64-win'
+          $dmlInc = Split-Path (Find-One downloads/dml DirectML.h 'include')
+
+          New-Item -ItemType Directory -Force third_party/ort/include, third_party/ort/lib, third_party/ort/bin, third_party/dml/include, third_party/dml/bin | Out-Null
+          Copy-Item "$ortInc/*" third_party/ort/include -Recurse -Force
+          Copy-Item $ortLib third_party/ort/lib
+          Get-ChildItem (Split-Path $ortDll) -Filter *.dll | Where-Object { $_.Name -ne 'DirectML.dll' } | Copy-Item -Destination third_party/ort/bin
+          Copy-Item "$dmlInc/*" third_party/dml/include -Recurse -Force
+          Copy-Item $dmlDll third_party/dml/bin
+
+          # Robust Video Matting models (GPL-3.0)
+          foreach ($m in 'rvm_mobilenetv3_fp16', 'rvm_mobilenetv3_fp32', 'rvm_resnet50_fp16') {
+            Get-File "$env:RVM_URL/$m.onnx" "downloads/$m.onnx"
+          }
+
+          Write-Host "ONNX Runtime files:"; Get-ChildItem third_party/ort/bin | ForEach-Object { "  " + $_.Name }
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DIPK_BUILD_TESTS=ON "-DORT_VERSION=$env:ORT_VERSION"
+          if ($LASTEXITCODE) { throw "cmake configure failed" }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE) { throw "build failed" }
+
+      - name: Run mask tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item third_party/ort/bin/*.dll build/Release/
+          ./build/Release/test_maskops.exe
+          if ($LASTEXITCODE) { throw "mask tests failed" }
+
+      - name: Check the plugin DLL
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dll = "build/Release/IMAGPersonKey.dll"
+          # Resolume needs the plugMain export
+          $exports = dumpbin /nologo /exports $dll | Out-String
+          if ($exports -notmatch 'plugMain') { throw "plugMain is not exported" }
+          # The embedded manifest must point at our private ONNX Runtime folder
+          mt.exe -nologo "-inputresource:$dll;#2" -out:embedded.manifest
+          if ($LASTEXITCODE) { throw "no manifest embedded in the DLL" }
+          Get-Content embedded.manifest
+          if (-not (Select-String -Path embedded.manifest -Pattern 'IMAGPersonKey.Ort' -Quiet)) { throw "manifest does not reference IMAGPersonKey.Ort" }
+          dumpbin /nologo /dependents $dll
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkg = "dist/IMAG Person Key"
+          $asm = "$pkg/IMAGPersonKey.Ort"
+          New-Item -ItemType Directory -Force $asm, "$pkg/licenses" | Out-Null
+
+          Copy-Item build/Release/IMAGPersonKey.dll $pkg
+          foreach ($m in 'rvm_mobilenetv3_fp16', 'rvm_mobilenetv3_fp32', 'rvm_resnet50_fp16') {
+            Copy-Item "downloads/$m.onnx" "$pkg/IMAGPersonKey.$m.onnx"
+          }
+
+          # Private side-by-side assembly with our own ONNX Runtime + DirectML
+          Copy-Item third_party/ort/bin/*.dll $asm
+          Copy-Item third_party/dml/bin/DirectML.dll $asm
+          $files = Get-ChildItem $asm -Filter *.dll | ForEach-Object { "  <file name=`"$($_.Name)`"/>" }
+          $manifest = @(
+            '<?xml version="1.0" encoding="utf-8" standalone="yes"?>'
+            '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">'
+            "  <assemblyIdentity type=`"win32`" name=`"IMAGPersonKey.Ort`" version=`"$($env:ORT_VERSION).0`" processorArchitecture=`"amd64`"/>"
+          ) + $files + @('</assembly>')
+          Set-Content -Path "$asm/IMAGPersonKey.Ort.manifest" -Value $manifest -Encoding utf8NoBOM
+          Get-Content "$asm/IMAGPersonKey.Ort.manifest"
+
+          # Licences
+          Copy-Item LICENSE "$pkg/licenses/IMAGPersonKey-and-RobustVideoMatting-GPL-3.0.txt"
+          Get-ChildItem downloads/ort -File | Where-Object { $_.Name -match '^(LICENSE|ThirdPartyNotices)' } | ForEach-Object { Copy-Item $_.FullName "$pkg/licenses/onnxruntime-$($_.Name)" }
+          Get-ChildItem downloads/dml -File | Where-Object { $_.Name -match '^(LICENSE|ThirdPartyNotices)' } | ForEach-Object { Copy-Item $_.FullName "$pkg/licenses/directml-$($_.Name)" }
+          Copy-Item third_party/ffgl/LICENSE.md "$pkg/licenses/ffgl-LICENSE.md"
+          Copy-Item packaging/INSTALL.txt $pkg
+
+          Get-ChildItem -Recurse dist | ForEach-Object { $_.FullName.Substring((Resolve-Path dist).Path.Length) }
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: IMAGPersonKey-windows-x64
+          path: imag-person-key/dist/
+
+      - name: Zip for release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: Compress-Archive -Path "dist/IMAG Person Key" -DestinationPath IMAGPersonKey-windows-x64.zip
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: imag-person-key/IMAGPersonKey-windows-x64.zip
