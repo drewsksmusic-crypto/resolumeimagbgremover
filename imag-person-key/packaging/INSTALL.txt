@@ -1,0 +1,23 @@
+IMAG Person Key - install
+=========================
+
+1. Close Resolume Arena.
+
+2. Copy this whole "IMAG Person Key" folder into your Extra Effects folder:
+
+     Documents\Resolume Arena\Extra Effects\
+
+   (If you use a different folder, check Arena > Preferences > Video > Extra Effects / Sources.)
+   Keep everything together: the .dll, the .onnx model files and the IMAGPersonKey.Ort folder
+   must stay side by side exactly as they are in this zip.
+
+3. Start Arena. The effect shows up under Effects as "IMAG Person Key".
+
+4. Drop it on the layer with your camera input. For the first second or two the camera passes
+   through unchanged while the AI model loads. Set Output to "Setup View" to check it: removed
+   areas turn red, and a status light shows top-left:
+     yellow = loading    green = running on the GPU
+     orange = running on the CPU (slow, something is wrong with the GPU path)    red = failed
+
+Needs: Windows 10/11 64-bit, a DirectX 12 graphics card (any recent NVIDIA works).
+If it shows orange or red, check the Resolume log for lines starting with "IMAG Person Key".

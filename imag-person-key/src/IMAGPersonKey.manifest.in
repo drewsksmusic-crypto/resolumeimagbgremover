@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32"
+                    name="IMAGPersonKey"
+                    version="@PROJECT_VERSION@.0"
+                    processorArchitecture="amd64"/>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32"
+                        name="IMAGPersonKey.Ort"
+                        version="@IPK_ORT_ASSEMBLY_VERSION@"
+                        processorArchitecture="amd64"/>
+    </dependentAssembly>
+  </dependency>
+</assembly>
