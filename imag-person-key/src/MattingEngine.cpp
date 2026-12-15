@@ -89,7 +89,19 @@ struct MattingEngine::Impl
 	std::vector< uint8_t > mask;
 	MaskPostProcessor post;
 
-	Ort::MemoryInfo memInfo{ nullptr };
+	// Every ONNX Runtime object lives behind a pointer and is released on the worker thread.
+	// Destroying an Ort:: wrapper calls into the runtime, which is only set up once the worker has
+	// started, so a plugin instance that was created and deleted without running (Resolume does
+	// this when it scans effects at startup) must hold none of them.
+	std::unique_ptr< Ort::MemoryInfo > memInfo;
+
+	void ReleaseOrt()
+	{
+		session.reset();
+		rec.clear();
+		memInfo.reset();
+		env.reset();
+	}
 
 	void ResetRecurrent()
 	{
@@ -163,8 +175,6 @@ void MattingEngine::Stop()
 		inCv.notify_all();
 		worker.join();
 	}
-	impl->session.reset();
-	impl->rec.clear();
 	state = EngineState::Idle;
 }
 
@@ -328,11 +338,12 @@ void MattingEngine::WorkerMain()
 	try
 	{
 		I.env.reset( new Ort::Env( ORT_LOGGING_LEVEL_WARNING, "IMAGPersonKey" ) );
-		I.memInfo = Ort::MemoryInfo::CreateCpu( OrtArenaAllocator, OrtMemTypeDefault );
+		I.memInfo.reset( new Ort::MemoryInfo( Ort::MemoryInfo::CreateCpu( OrtArenaAllocator, OrtMemTypeDefault ) ) );
 	}
 	catch( const std::exception& e )
 	{
 		Log( std::string( "ONNX Runtime failed to start: " ) + e.what() );
+		I.ReleaseOrt();
 		state = EngineState::Failed;
 		return;
 	}
@@ -417,12 +428,12 @@ void MattingEngine::WorkerMain()
 			float ratioVal = ratio;
 			std::vector< Ort::Value > inputs;
 			if( I.fp16 )
-				inputs.push_back( Ort::Value::CreateTensor< Ort::Float16_t >( I.memInfo, I.srcH.data(), I.srcH.size(), srcShape, 4 ) );
+				inputs.push_back( Ort::Value::CreateTensor< Ort::Float16_t >( *I.memInfo, I.srcH.data(), I.srcH.size(), srcShape, 4 ) );
 			else
-				inputs.push_back( Ort::Value::CreateTensor< float >( I.memInfo, I.srcF.data(), I.srcF.size(), srcShape, 4 ) );
+				inputs.push_back( Ort::Value::CreateTensor< float >( *I.memInfo, I.srcF.data(), I.srcF.size(), srcShape, 4 ) );
 			for( auto& r : I.rec )
 				inputs.push_back( std::move( r ) );
-			inputs.push_back( Ort::Value::CreateTensor< float >( I.memInfo, &ratioVal, 1, ratioShape, 1 ) );
+			inputs.push_back( Ort::Value::CreateTensor< float >( *I.memInfo, &ratioVal, 1, ratioShape, 1 ) );
 
 			auto t0 = std::chrono::steady_clock::now();
 			auto outputs = I.session->Run( Ort::RunOptions{ nullptr }, kInputNames, inputs.data(), inputs.size(), kOutputNames, 5 );
@@ -479,8 +490,7 @@ void MattingEngine::WorkerMain()
 		}
 	}
 
-	I.session.reset();
-	I.rec.clear();
+	I.ReleaseOrt();
 }
 
 } // namespace ipk
